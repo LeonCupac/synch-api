@@ -12,7 +12,6 @@ export default defineConfig({
 			const migrations = await readD1Migrations(path.join(__dirname, "drizzle"));
 
 			return {
-				main: "./src/index.ts",
 				wrangler: {
 					configPath: "./wrangler.jsonc",
 					environment: "managed",
@@ -27,7 +26,6 @@ export default defineConfig({
 						WWW_BASE_URL: process.env.WWW_BASE_URL ?? "http://localhost:4321",
 						BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET,
 						SYNC_TOKEN_SECRET: process.env.SYNC_TOKEN_SECRET,
-						SELF_HOSTED: false,
 						DEV_MODE: false,
 						AUTH_EMAIL_FROM: "Synch <noreply@example.com>",
 						TEST_MIGRATIONS: migrations,
