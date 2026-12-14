@@ -1,3 +1,4 @@
+import { CLIENT_KINDS, isStrictSemver, requiresClientUpdate, UPDATE_REQUIRED_CLOSE_CODE } from "../../../server/modules/plugin-version";
 import type { ServerControlMessage, SocketGateway } from "../../../server/modules/sync";
 import type { SocketSession } from "../../../server/engine";
 import { shouldReplaceSocketSession } from "../../../server/engine";
@@ -14,7 +15,7 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 		super();
 	}
 
-	async openSocket(request: Request, socketSession: SocketSession): Promise<Response> {
+	async openSocket(request: Request, socketSession: SocketSession, onOpen: () => Promise<void>): Promise<Response> {
 		const selectedProtocol = selectSyncWebSocketProtocol(request);
 		const socketPair = new WebSocketPair();
 		const client = socketPair[0];
@@ -23,6 +24,12 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 		const connectionId = this.connectionIdFor(server);
 		this.attachSocketSession(connectionId, socketSession);
 		this.closeSupersededSockets(server, socketSession);
+		try {
+			await onOpen();
+		} catch (error) {
+			this.closeNativeSocket(server, 1012, "could not schedule session maintenance");
+			throw error;
+		}
 		return new Response(null, {
 			status: 101,
 			headers: selectedProtocol ? { "Sec-WebSocket-Protocol": selectedProtocol } : undefined,
@@ -31,19 +38,11 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 	}
 
 	connectionIdFor(socket: WebSocket): string {
-		const existing = this.connectionIds.get(socket);
-		if (existing) return existing;
-		const attachment = readSerializedAttachment(socket);
-		if (
-			attachment &&
-			typeof attachment === "object" &&
-			"connectionId" in attachment &&
-			typeof attachment.connectionId === "string"
-		) {
-			this.connectionIds.set(socket, attachment.connectionId);
-			return attachment.connectionId;
-		}
-		const connectionId = crypto.randomUUID();
+		return this.connectionIds.get(socket) ?? this.restoreConnectionId(socket, readSerializedAttachment(socket));
+	}
+
+	private restoreConnectionId(socket: WebSocket, attachment: Partial<SocketAttachment> | null): string {
+		const connectionId = typeof attachment?.connectionId === "string" ? attachment.connectionId : crypto.randomUUID();
 		this.connectionIds.set(socket, connectionId);
 		return connectionId;
 	}
@@ -68,7 +67,7 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 	}
 
 	protected sessionForBroadcast(socket: WebSocket): SocketSession | null {
-		return this.readSocketSession(this.connectionIdFor(socket));
+		return this.readOpenSession(socket, this.connectionIdFor(socket));
 	}
 
 	closeSocket(connectionId: string, code: number, reason: string): void {
@@ -85,7 +84,7 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 		for (const socket of this.ctx.getWebSockets()) {
 			const connectionId = this.connectionIdFor(socket);
 			if (socket === current || connectionId === currentConnectionId) continue;
-			const existing = this.readSocketSessionFromSocket(socket, connectionId);
+			const existing = this.parseSocketSession(readSerializedAttachment(socket), connectionId);
 			if (existing && shouldReplaceSocketSession(existing, session)) {
 				this.sendSocketMessage(connectionId, {
 					type: "session_error",
@@ -99,27 +98,35 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 
 	readSocketSession(connectionId: string): SocketSession | null {
 		const socket = this.findSocket(connectionId);
-		if (!socket || socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) return null;
-		return this.readSocketSessionFromSocket(socket, connectionId);
+		return socket ? this.readOpenSession(socket, connectionId) : null;
 	}
 
-	listSocketSessions(): { connectionId: string; session: SocketSession }[] {
+	private readOpenSession(socket: WebSocket, connectionId: string): SocketSession | null {
+		if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) return null;
+		return this.parseSocketSession(readSerializedAttachment(socket), connectionId);
+	}
+
+	listSocketSessions() {
 		return this.ctx.getWebSockets().flatMap((socket) => {
 			const connectionId = this.connectionIdFor(socket);
-			const session = this.readSocketSession(connectionId);
-			return session ? [{ connectionId, session }] : [];
+			const session = this.readOpenSession(socket, connectionId);
+			return session ? [{
+				connectionId,
+				session,
+				close: (code: number, reason: string) => this.closeNativeSocket(socket, code, reason),
+			}] : [];
 		});
 	}
 
-	private readSocketSessionFromSocket(
-		socket: WebSocket,
+	private parseSocketSession(
+		maybeSession: Partial<SocketAttachment> | null,
 		connectionId: string,
 	): SocketSession | null {
-		const attachment = readSerializedAttachment(socket);
-		if (!attachment || typeof attachment !== "object") return null;
-		const maybeSession = attachment as Partial<SocketAttachment>;
+		if (!maybeSession) return null;
 		if (
 			(maybeSession.connectionId !== undefined && maybeSession.connectionId !== connectionId) ||
+			typeof maybeSession.sid !== "string" || !maybeSession.sid ||
+			typeof maybeSession.authExpiresAt !== "number" || !Number.isSafeInteger(maybeSession.authExpiresAt) ||
 			typeof maybeSession.userId !== "string" ||
 			typeof maybeSession.localVaultId !== "string" ||
 			typeof maybeSession.vaultId !== "string"
@@ -128,8 +135,17 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 			maybeSession.accessVersion !== undefined &&
 			(!Number.isSafeInteger(maybeSession.accessVersion) || maybeSession.accessVersion < 1)
 		) return null;
+		const { client } = maybeSession;
+		if (client !== undefined && (
+			!client || !CLIENT_KINDS.includes(client.type) ||
+			typeof client.version !== "string" || !isStrictSemver(client.version)
+		)) return null;
 		return {
+			...(maybeSession.helloPending ? { helloPending: true } : {}),
+			...(client ? { client } : {}),
 			userId: maybeSession.userId,
+			sid: maybeSession.sid,
+			authExpiresAt: maybeSession.authExpiresAt,
 			localVaultId: maybeSession.localVaultId,
 			vaultId: maybeSession.vaultId,
 			...(maybeSession.accessVersion === undefined ? {} : { accessVersion: maybeSession.accessVersion }),
@@ -157,14 +173,28 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 	}
 
 	protected trySend(socket: WebSocket, encoded: string): boolean {
-		if (socket.readyState !== WebSocket.OPEN) return false;
-		try {
-			socket.send(encoded);
-			return true;
-		} catch (error) {
-			if (isClosedWebSocketSendError(error)) return false;
-			throw error;
+		if (socket.readyState !== WebSocket.OPEN || !this.checkSocketAuth(socket)) return false;
+		return sendToOpenSocket(socket, encoded);
+	}
+
+	// Runs before any restored session can be renewed or change subscriptions.
+	revalidateSockets(): void {
+		for (const socket of this.ctx.getWebSockets()) {
+			if (socket.readyState !== WebSocket.OPEN) continue;
+			const client = this.checkSocketAuth(socket)?.client;
+			if (client && requiresClientUpdate(client)) {
+				this.closeNativeSocket(socket, UPDATE_REQUIRED_CLOSE_CODE, "update_required");
+			}
 		}
+	}
+
+	private checkSocketAuth(socket: WebSocket): Partial<SocketAttachment> | null {
+		const attachment = readSerializedAttachment(socket);
+		const connectionId = this.connectionIds.get(socket) ?? this.restoreConnectionId(socket, attachment);
+		const session = this.parseSocketSession(attachment, connectionId);
+		if (session && session.authExpiresAt > Date.now()) return attachment;
+		this.closeNativeSocket(socket, 1012, "refresh sync credentials");
+		return null;
 	}
 
 	private closeNativeSocket(socket: WebSocket, code: number, reason: string): void {
@@ -177,8 +207,19 @@ export class CoordinatorSocketService extends SocketBroadcaster<WebSocket> imple
 	}
 }
 
-function readSerializedAttachment(socket: WebSocket): unknown {
-	return socket.deserializeAttachment() as unknown;
+function readSerializedAttachment(socket: WebSocket): Partial<SocketAttachment> | null {
+	const value: unknown = socket.deserializeAttachment();
+	return value && typeof value === "object" ? value as Partial<SocketAttachment> : null;
+}
+
+function sendToOpenSocket(socket: WebSocket, encoded: string): boolean {
+	try {
+		socket.send(encoded);
+		return true;
+	} catch (error) {
+		if (isClosedWebSocketSendError(error)) return false;
+		throw error;
+	}
 }
 
 function isClosedWebSocketSendError(error: unknown): boolean {

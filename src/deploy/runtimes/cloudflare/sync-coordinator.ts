@@ -1,25 +1,27 @@
 import { DurableObject } from "cloudflare:workers";
+import { UPDATE_REQUIRED_CLOSE_CODE } from "../../../server/modules/plugin-version";
 import type { CoordinatorApi } from "../../../server/modules/sync";
 import type { VaultAccessDecision, VerifiedVaultAccess } from "../../../server/engine";
-import { SyncCoordinatorApplicationError } from "../../../server/engine";
+import { SyncCoordinatorApplicationError, VaultAccessError } from "../../../server/engine";
 import { apiError } from "../../../server/http/errors";
 import { decodeSocketMessage } from "../../../server/modules/sync";
 import { formatLogError, formatRequestForLog } from "../../../server/platform/logging";
 import { createCoordinatorRuntime, type CoordinatorPolicyFactory } from "./coordinator";
+import type { CloudflareRuntimeEnv } from "./config";
 
 const ALARM_FAILURE_RETRY_MS = 30 * 1000;
 
-// Normal closure, going away, close without a status, or replacement by a newer session.
-const EXPECTED_CLOSE_CODES = new Set([1000, 1001, 1005, 4409]);
+// Normal closure, going away, close without a status, credential refresh, client update or session replacement.
+const EXPECTED_CLOSE_CODES = new Set([1000, 1001, 1005, 1012, UPDATE_REQUIRED_CLOSE_CODE, 4409]);
 
 type SocketTermination =
 	| { event: "webSocketClose"; code: number; wasClean: boolean }
 	| { event: "webSocketError"; errorType: string };
 
-export abstract class CloudflareSyncCoordinator extends DurableObject {
+export abstract class CloudflareSyncCoordinator extends DurableObject<CloudflareRuntimeEnv> {
 	private readonly runtime: ReturnType<typeof createCoordinatorRuntime>;
 
-	protected constructor(ctx: DurableObjectState, env: Env, policy: CoordinatorPolicyFactory) {
+	protected constructor(ctx: DurableObjectState, env: CloudflareRuntimeEnv, policy: CoordinatorPolicyFactory) {
 		super(ctx, env);
 		this.runtime = createCoordinatorRuntime(ctx, env, policy);
 	}
@@ -256,6 +258,7 @@ function internalErrorResponse(): Response {
 }
 
 function mapCoordinatorRpcError(error: unknown): unknown {
+	if (error instanceof VaultAccessError) return apiError(error.status, error.code, error.message);
 	if (!(error instanceof SyncCoordinatorApplicationError)) return error;
 	if (error.code === "sync_paused") {
 		return apiError(

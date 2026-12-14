@@ -10,14 +10,14 @@ export type CommitMutationsCommittedMessage = Reply<
 	"commit_mutations_committed",
 	Pick<Commit, "cursor" | "results">
 >;
-export type EntryStatesListedMessage = Reply<"entry_states_listed", ReturnType<Entries["listStates"]>>;
+export type EntryStatesListedMessage = Reply<"entry_states_listed", Awaited<ReturnType<Entries["listStates"]>>>;
 export type EntryVersionsListedMessage = Reply<
 	"entry_versions_listed",
-	ReturnType<Entries["listVersions"]>
+	Awaited<ReturnType<Entries["listVersions"]>>
 >;
 export type DeletedEntriesListedMessage = Reply<
 	"deleted_entries_listed",
-	ReturnType<Entries["listDeleted"]>
+	Awaited<ReturnType<Entries["listDeleted"]>>
 >;
 export type EntryVersionsRestoredMessage = Reply<
 	"entry_versions_restored",
@@ -30,11 +30,13 @@ export type DeletedEntriesPurgedMessage = Reply<
 
 export type HelloAckMessage = {
 	type: "hello_ack";
+	apiVersion: string;
 	requestId: string;
 	cursor: number;
 	policy: VaultPolicySnapshot;
 	storageStatus: StorageStatusSnapshot;
 	presenceSupported: true;
+	reauthenticateAfterMs: number;
 };
 
 export type CursorAdvancedMessage = {
@@ -124,6 +126,8 @@ type RequestFailedMessage<Type extends string> = {
 
 export type ServerControlMessage =
 	| HelloAckMessage
+	| Reply<"reauthenticated", { reauthenticateAfterMs: number }>
+	| { type: "reauthentication_failed"; requestId: string }
 	| CursorAdvancedMessage
 	| StorageStatusUpdatedMessage
 	| PolicyUpdatedMessage
@@ -171,5 +175,4 @@ export type RestoreEntryVersionsResult = {
 
 export type DeletedEntriesPurgeResult = {
 	message: DeletedEntriesPurgedMessage;
-	candidateBlobIds: string[];
 };

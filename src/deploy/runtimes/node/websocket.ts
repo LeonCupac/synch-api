@@ -121,7 +121,8 @@ export function createNodeWebSocketUpgradeHandler(runtime: { coordinatorNamespac
 			ws.on("close", onDisconnect);
 			ws.on("error", onDisconnect);
 
-			track(coordinator.socketConnectionService.completeSocketOpen()).catch((error: unknown) => {
+			track(coordinator.socketConnectionService.completeSocketOpen(session)).catch((error: unknown) => {
+				ws.close(1012, "could not schedule session maintenance");
 				console.error("[node-websocket] completeSocketOpen failed", error);
 			});
 		});
@@ -138,7 +139,7 @@ export function createNodeWebSocketUpgradeHandler(runtime: { coordinatorNamespac
 
 	async function drainPendingTasks(): Promise<void> {
 		while (pendingTasks.size > 0) {
-			await Promise.allSettled([...pendingTasks]);
+			await Promise.allSettled(pendingTasks);
 		}
 	}
 
