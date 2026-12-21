@@ -7,7 +7,9 @@ import {
 } from "../../domain/blobs/access-policy";
 import type { Mutation } from "../../domain/replication/types";
 
-type Stores = Pick<CoordinatorStores, "blobs" | "blobReferences">;
+type Stores = Pick<CoordinatorStores, "blobReferences"> & {
+	blobs: Pick<CoordinatorStores["blobs"], "readBlob">;
+};
 
 export type BlobExists = (vaultId: string, blobId: string) => Promise<boolean>;
 
@@ -53,11 +55,11 @@ export async function preflightCommitReferences(
 
 function v2BlobFacts(stores: Stores, id: string, now: number): V2BlobFacts | null {
 	const blob = stores.blobs.readBlob(id);
-	if (!blob) return null;
+	if (!blob || blob.kind !== "whole") return null;
 	const { state } = blob;
 	return state === "pending_delete"
 		? { state, references: stores.blobReferences.read(id, now) }
-		: { state };
+		: { state, deleteAfter: blob.deleteAfter };
 }
 
 export function canReadBlob(stores: Stores, id: string, now: number): boolean {

@@ -10,12 +10,10 @@ import {
 	resolveMutationReplay,
 	type EntryMutationDecision,
 } from "../../domain/replication/entry-policy";
-import type { MutationOrigin } from "../../domain/replication/history-policy";
-import { persistMutation } from "./persist-mutation";
+import { historyExpiry, type MutationOrigin } from "../../domain/replication/history-policy";
+import { createMutationBatch } from "./persist-mutation";
 import { planV2Commit, prepareV2Batch, type BatchItem } from "./commit-replay";
 import type { CommitMutationBatchResult, Mutation, CommitResult } from "../../domain/replication/types";
-
-const DAY_IN_MS = 24 * 60 * 60 * 1000;
 
 type Dependencies = {
 	blobLocks: BlobOperationLocks;
@@ -42,7 +40,9 @@ export function createCommit({
 }: Dependencies) {
 	function requireAccess(author: EntrySession, state: CoordinatorStores["state"]) {
 		requireSessionAccess(author);
-		if (state.readVaultId() !== author.vaultId) throw new Error("durable object vault id mismatch");
+		const session = state.readSessionState();
+		if (!session || session.vaultId !== author.vaultId) throw new Error("durable object vault id mismatch");
+		return session;
 	}
 
 	function applyBatch(
@@ -54,22 +54,24 @@ export function createCommit({
 		const now = readTime();
 		return unitOfWork.run((stores) => {
 			// Access and entry heads may have changed during object preflight.
-			requireAccess(author, stores.state);
-			const initialCursor = stores.state.currentCursor();
-			const versionExpiresAt = now + stores.state.readVersionHistoryRetentionDays() * DAY_IN_MS;
+			const { currentCursor: initialCursor, versionHistoryRetentionDays } = requireAccess(author, stores.state);
+			const versionExpiresAt = historyExpiry(now, versionHistoryRetentionDays);
+			const ids = batch.filter(item => !item.duplicate).map(item => item.mutation.entryId);
+			const writes = createMutationBatch(stores, newId, ids);
 			const results: CommitMutationBatchResult[] = [];
 			let broadcastCursor: number | null = null;
 			let gcAt: number | null = null;
 			let highestResponseCursor: number | null = null;
-			for (const { mutation, duplicate } of batch) {
-				const current = duplicate ? null : stores.entries.readEntry(mutation.entryId);
+			for (const { mutation, duplicate, rejection } of batch) {
+				const current = duplicate ? null : writes.readEntry(mutation.entryId);
 				const decision: EntryMutationDecision =
 					resolveMutationReplay(mutation, current, duplicate) ??
+					rejection ??
 					rejectStaleMutation(mutation, current) ??
 					decideNewEntryMutation({
 						mutation,
 						current,
-						blob: checkReference(mutation, stores, now),
+						blob: checkReference(mutation, writes.references, now),
 						cursor: broadcastCursor ?? initialCursor,
 						author,
 						now,
@@ -81,7 +83,7 @@ export function createCommit({
 					continue;
 				}
 				if (decision.status === "apply") {
-					const deadline = persistMutation(stores, decision, newId);
+					const deadline = writes.persist(decision);
 					if (deadline !== null) gcAt = Math.min(gcAt ?? deadline, deadline);
 					broadcastCursor = decision.result.cursor;
 				}
@@ -90,6 +92,7 @@ export function createCommit({
 			}
 
 			if (broadcastCursor !== null) {
+				writes.flush();
 				stores.state.saveCommit(broadcastCursor, now);
 				enqueueCommitMaintenance(stores, now, gcAt);
 			}

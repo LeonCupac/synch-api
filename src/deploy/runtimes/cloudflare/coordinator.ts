@@ -8,7 +8,7 @@ import { DurableCoordinatorStorage } from "./durable-object-storage";
 import { DurableObjectCoordinatorStorageHandle } from "./storage-handle";
 
 export type CoordinatorPolicyFactory = (db: ReturnType<typeof createDb>) =>
-	Pick<CoordinatorApplicationConfig, "policyReader" | "configuredLimits">;
+	Pick<CoordinatorApplicationConfig, "policyReader" | "configuredLimits"> & { databaseLimitBytes?: number };
 
 export function createCoordinatorRuntime(
 	ctx: DurableObjectState,
@@ -33,10 +33,13 @@ export function createCoordinatorRuntime(
 			storageHandle,
 			blobStorage: new R2BlobObjectStorage(env.SYNC_BLOBS),
 			socketGateway: socketService,
+			socketHandshake: socketService,
 			socketCounter: { count: () => ctx.getWebSockets().length },
 			maintenanceScheduler,
 		},
 		{
+			// Community deployments can run on Workers Free.
+			databaseLimitBytes: 1_000_000_000,
 			...createPolicy(db),
 			syncTokenSecret: env.SYNC_TOKEN_SECRET,
 			syncTokenTtlSeconds: env.SYNC_TOKEN_TTL_SECONDS,

@@ -1,7 +1,10 @@
+import { revisionContent } from "../../domain/replication/projections";
+import { decodeId, type StoredId } from "../../../db/do/uuid";
+import { retireUnpinnedObjects } from "./retire-objects";
 import { GC_BATCH_SIZE } from "../../domain/blobs/gc-policy";
 import type { EntryVersionCaptureReason } from "../../domain/replication/types";
 import type { EntryVersionRecord } from "../../domain/replication/revision";
-import { and, desc, eq, gt, isNotNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, sql } from "drizzle-orm";
 
 import * as doSchema from "../../../db/do";
 import type { EntryVersionPageCursor } from "../../domain/replication/types";
@@ -9,7 +12,7 @@ import type {
 	EntryVersionSummary,
 	RestoreSource,
 } from "../../domain/replication/projections";
-import type { CoordinatorStorageHandle } from "./storage-handle";
+import { runChanges, type CoordinatorStorageHandle } from "./storage-handle";
 
 export class CoordinatorEntryVersionStore {
 	constructor(private readonly handle: CoordinatorStorageHandle) {}
@@ -27,23 +30,25 @@ export class CoordinatorEntryVersionStore {
 			op: versions.opType,
 			blobId: versions.blobId,
 			encryptedMetadata: versions.encryptedMetadata,
+			kind: doSchema.blobs.kind,
+			sizeBytes: doSchema.blobs.sizeBytes,
 			reason: versions.reason,
 			capturedAt: versions.capturedAt,
 		})
 			.from(versions)
+			.leftJoin(doSchema.blobs, eq(versions.blobId, doSchema.blobs.blobId))
 			.where(and(
 				eq(versions.entryId, entryId),
 				gt(versions.expiresAt, now),
-				before ? or(
-					lt(versions.capturedAt, before.capturedAt),
-					and(eq(versions.capturedAt, before.capturedAt), lt(versions.versionId, before.versionId)),
-				) : undefined,
+				before ? sql`(${versions.capturedAt}, ${versions.versionId}) <
+					(${before.capturedAt}, ${sql.param(before.versionId, versions.versionId)})` : undefined,
 			))
 			.orderBy(desc(versions.capturedAt), desc(versions.versionId))
 			.limit(limit)
 			.all()
-			.map(row => ({
+			.map(({ kind, sizeBytes, ...row }) => ({
 				...row,
+				...revisionContent(row.op === "delete" ? null : row.blobId, kind, sizeBytes),
 				op: row.op as EntryVersionSummary["op"],
 				reason: row.reason as EntryVersionCaptureReason,
 			}));
@@ -70,8 +75,9 @@ export class CoordinatorEntryVersionStore {
 	}
 
 	insertEntryVersion(input: EntryVersionRecord): boolean {
-		const inserted = this.handle.db
-			.insert(doSchema.entryVersions)
+		const { entryVersions } = doSchema;
+		const insert = this.handle.db
+			.insert(entryVersions)
 			.values({
 				versionId: input.versionId,
 				entryId: input.entryId,
@@ -86,12 +92,13 @@ export class CoordinatorEntryVersionStore {
 				createdByUserId: input.createdByUserId,
 				createdByLocalVaultId: input.createdByLocalVaultId,
 			})
-			.onConflictDoNothing()
-			.returning({ versionId: doSchema.entryVersions.versionId })
-			.get();
-
-		return inserted !== undefined;
+			// A version ID collision does not prove that this bucket has a snapshot.
+			.onConflictDoNothing({
+				target: [entryVersions.entryId, entryVersions.reason, entryVersions.bucketStartMs],
+			});
+		return runChanges(this.handle, insert) === 1;
 	}
+
 	hasRestorableHistory(entryId: string, now: number): boolean {
 		return (
 			this.handle.db
@@ -114,10 +121,11 @@ export class CoordinatorEntryVersionStore {
 		this.handle.db.delete(entryVersions).where(eq(entryVersions.entryId, entryId)).run();
 	}
 	expireEntryVersions(now: number, limit = GC_BATCH_SIZE): void {
-		this.handle.exec(
-			`DELETE FROM entry_versions WHERE rowid IN (
-				SELECT rowid FROM entry_versions WHERE expires_at <= ? ORDER BY expires_at LIMIT ?
-			)`, now, limit,
+		const removed = this.handle.db.all<{ blob_id: StoredId | null }>(
+			sql`DELETE FROM entry_versions WHERE rowid IN (
+				SELECT rowid FROM entry_versions WHERE expires_at <= ${now} ORDER BY expires_at LIMIT ${limit}
+			) RETURNING blob_id`,
 		);
+		retireUnpinnedObjects(this.handle, removed.flatMap(row => row.blob_id ? [decodeId(row.blob_id)] : []), now);
 	}
 }

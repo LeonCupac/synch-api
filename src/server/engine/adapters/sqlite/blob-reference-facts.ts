@@ -1,7 +1,7 @@
-import { and, eq, exists, gt, max, ne, sql } from "drizzle-orm";
+import { type SQL, and, eq, exists, gt, isNull, max, ne, not, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/sqlite-core";
 
-import { blobs, entries, entryVersions } from "../../../db/do";
+import { blobs, entries, entryVersions, objectMembers, transfers } from "../../../db/do";
 
 // Use the same predicates for a single UUID and a correlated blobs query.
 // Drizzle binds UUID parameters through the column encoder and keeps outer
@@ -40,4 +40,26 @@ export function blobReferenceColumns(now: number) {
 		hasCurrentReference: sql<number>`${currentBlobReference()}`,
 		hasRetainedHistory: sql<number>`${retainedBlobReference(now)}`,
 	};
+}
+
+export function incomingEdge() {
+	return exists(query.select({ one: sql`1` }).from(objectMembers)
+		.where(eq(objectMembers.childId, blobs.blobId)));
+}
+
+export function outgoingEdge() {
+	return exists(query.select({ one: sql`1` }).from(objectMembers)
+		.where(eq(objectMembers.parentId, blobs.blobId)));
+}
+
+export function activeTransfer(now: number) {
+	// Match each partial index exactly. The writer slot is unique per root.
+	const pinned = (direction: SQL) => exists(query.select({ one: sql`1` }).from(transfers)
+		.where(and(eq(transfers.rootId, blobs.blobId), direction,
+			sql`${transfers.phase} IN ('open', 'sealed')`, gt(transfers.expiresAt, now))));
+	return or(pinned(sql`${transfers.direction} = 'upload'`), pinned(sql`${transfers.direction} = 'read'`))!;
+}
+
+export function noObjectPins(now: number) {
+	return and(isNull(blobs.ioUntil), not(incomingEdge()), not(activeTransfer(now)));
 }
